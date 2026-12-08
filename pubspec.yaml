@@ -12,6 +12,7 @@ dependencies:
   google_mlkit_text_recognition: ^0.14.0
   image_picker: ^1.1.2
   image: ^4.2.0
+  archive: ^3.6.1
   path_provider: ^2.1.4
   share_plus: ^10.1.4
   video_player: ^2.9.2
