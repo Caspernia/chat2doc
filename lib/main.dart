@@ -40,10 +40,14 @@ class Msg {
   bool flag; // 需要核对
   String why;
   double y;
+  String raw = ''; // 识别原文（修改不会覆盖）
+  int src = -1; // 来自第几张截图
+  double fx0 = 0, fx1 = 0, fy0 = 0, fy1 = 0; // 在那张截图里的位置
+  String? caption; // 图片里的文字
   Msg(this.s, this.t,
       {this.kind = 'text', this.quote, this.img, this.iw = 0, this.ih = 0, this.crop, this.flag = false, this.why = '', this.y = 0});
   Map<String, dynamic> toJson() =>
-      {'s': s, 't': t, 'k': kind, 'q': quote, 'img': img, 'iw': iw, 'ih': ih, 'crop': crop, 'f': flag, 'w': why};
+      {'s': s, 't': t, 'raw': raw, 'src': src, 'fr': [fx0, fx1, fy0, fy1], 'cap': caption, 'k': kind, 'q': quote, 'img': img, 'iw': iw, 'ih': ih, 'crop': crop, 'f': flag, 'w': why};
   static Msg fromJson(Map<String, dynamic> j) => Msg(j['s'] ?? 'other', j['t'] ?? '',
       kind: j['k'] ?? (j['img'] != null ? 'img' : (j['s'] == 'sys' ? 'sys' : 'text')),
       quote: j['q'],
@@ -52,7 +56,14 @@ class Msg {
       ih: j['ih'] ?? 0,
       crop: j['crop'],
       flag: j['f'] ?? false,
-      why: j['w'] ?? '');
+      why: j['w'] ?? '')
+    ..raw = j['raw'] ?? (j['t'] ?? '')
+    ..caption = j['cap']
+    ..src = j['src'] ?? -1
+    ..fx0 = ((j['fr'] ?? [0, 0, 0, 0])[0] as num).toDouble()
+    ..fx1 = ((j['fr'] ?? [0, 0, 0, 0])[1] as num).toDouble()
+    ..fy0 = ((j['fr'] ?? [0, 0, 0, 0])[2] as num).toDouble()
+    ..fy1 = ((j['fr'] ?? [0, 0, 0, 0])[3] as num).toDouble();
 }
 
 /// 某一帧里看到的一条消息
@@ -69,6 +80,11 @@ class Obs {
   bool truncTop = false, truncBot = false;
   bool stripped = false;
   bool noBubble = false;
+  double x0 = 0, x1 = 1;
+  int src = -1;
+  double fy0 = 0, fy1 = 0;
+  String note = '';
+  String? caption;
   Obs(this.kind, this.side, this.y0, this.y1, {this.sure = 0, this.text = ''});
   double get cy => (y0 + y1) / 2;
   bool get trunc => truncTop || truncBot;
@@ -76,11 +92,11 @@ class Obs {
 
 class Clu {
   final String kind;
-  double y0, y1;
+  double y0, y1, x0, x1;
   bool hasFull = false;
   bool drift = false;
   final List<Obs> obs = [];
-  Clu(this.kind, this.y0, this.y1);
+  Clu(this.kind, this.y0, this.y1, this.x0, this.x1);
   double get cy => (y0 + y1) / 2;
   void add(Obs o) {
     obs.add(o);
@@ -243,6 +259,7 @@ class _HomePageState extends State<HomePage> {
   double topCut = 0.17, botCut = 0.16; // 只用于录屏取帧时判断画面有没有动
   List<double>? meCol, otCol; // 自动学到的“我/对方”气泡颜色
   bool onlyFlag = false, showOrig = true;
+  String purpose = '存档'; // 存档 / 给AI分析 / 留证据
   final otherCtl = TextEditingController(text: '对方');
   final meCtl = TextEditingController(text: '我');
   final rec = TextRecognizer(script: TextRecognitionScript.chinese);
@@ -646,8 +663,33 @@ class _HomePageState extends State<HomePage> {
       for (final l in u.lines) {
         a += l.w * l.h;
       }
-      if (a / (u.w * u.h) > 0.25 && cjkCount(u.lines.map((l) => l.t).join()) >= 2) u.k = 'txt';
+      if (u.dom >= 0.25 && a / (u.w * u.h) > 0.25 && cjkCount(u.lines.map((l) => l.t).join()) >= 2) u.k = 'txt';
     }
+    // 引用卡片：颜色接近背景的块，或者里面是“名字: ……”
+    for (final u in units) {
+      if (u.k != 'txt' && u.k != 'img') continue;
+      final qs = u.lines.where((l) => _quotePre.hasMatch(cleanText(l.t))).length;
+      if ((dist(u.col, bg) < 45 && u.lines.isNotEmpty) || (u.lines.isNotEmpty && qs == u.lines.length) || (u.k == 'img' && qs > 0)) {
+        u.k = 'quote';
+      }
+    }
+    // 不是聊天图片的：头像那一列、小圆点、太小的碎片
+    for (final u in units) {
+      if (u.k == 'img' && (u.x1 < 0.2 || u.x0 > 0.8 || u.h < 0.08 || u.w < 0.12)) u.k = 'junk';
+    }
+    for (final qu in units.where((u) => u.k == 'quote')) {
+      Blob? par;
+      double best = 1e9;
+      for (final u in units.where((u) => u.k == 'txt' || u.k == 'img')) {
+        final gap = qu.y0 - u.y1;
+        if (gap > -0.01 && gap < 0.09 && qu.x1 > u.x0 - 0.06 && qu.x0 < u.x1 + 0.06 && gap < best) {
+          best = gap;
+          par = u;
+        }
+      }
+      if (par != null) par.qlines.addAll(qu.lines);
+    }
+    units.removeWhere((u) => u.k == 'quote' || u.k == 'junk');
     final hs = units.where((u) => u.k == 'txt').expand((u) => u.lines).map((l) => l.h).toList()..sort();
     final mh = hs.isEmpty ? 0.035 : hs[hs.length ~/ 2];
 
@@ -682,8 +724,11 @@ class _HomePageState extends State<HomePage> {
       final t = cleanText(l.t);
       if (t.isEmpty) continue;
       final centered = (l.cx - 0.5).abs() < 0.12 && l.x0 > 0.12 && l.x1 < 0.88;
-      if (centered && _timeRe.hasMatch(t) && t.length <= 22) {
-        obs.add(Obs('sys', 'sys', l.y0, l.y1, text: t));
+      final tm = RegExp(r'^(.{0,4}?)\s?(\d{1,2}[:：]\d{2})$').firstMatch(t);
+      if (centered && ((_timeRe.hasMatch(t) && t.length <= 22) || tm != null)) {
+        final o = Obs('sys', 'sys', l.y0, l.y1, text: t);
+        if (!_timeRe.hasMatch(t)) o.note = '时间前缀没认出（可能是“昨天”），请核对';
+        obs.add(o);
         continue;
       }
       Blob? par;
@@ -696,17 +741,22 @@ class _HomePageState extends State<HomePage> {
         }
       }
       final card = dist(at((l.x0 * W - W * 0.012).toInt(), (l.cy * W).toInt()), bg);
-      if (par != null && ((card > 8 && card < 90) || _quotePre.hasMatch(t) || l.h < mh * 0.85)) {
+      final isQ = _quotePre.hasMatch(t) || (card > 8 && card < 90);
+      if (par != null && (isQ || l.h < mh * 0.85)) {
         par.qlines.add(l);
         continue;
       }
+      if (isQ) continue; // 引用卡片但这一帧没看到它属于哪条，别的帧会补上
       if (centered) {
-        obs.add(Obs('sys', 'sys', l.y0, l.y1, text: t));
+        obs.add(Obs('sys', 'sys', l.y0, l.y1, text: '[平台提示] $t'));
         continue;
       }
-      if (l.h >= mh * 0.8 && cjkCount(t) >= 1) {
+      final nt = norm(t);
+      if (l.h >= mh * 0.8 && nt.length >= 2 && cjkCount(t) / nt.length >= 0.6) {
         final o = Obs('text', l.x0 < 1 - l.x1 ? 'other' : 'me', l.y0, l.y1, text: t);
         o.noBubble = true;
+        o.x0 = l.x0;
+        o.x1 = l.x1;
         obs.add(o);
       }
     }
@@ -720,30 +770,37 @@ class _HomePageState extends State<HomePage> {
       final ux1 = min(W, (u.x1 * W).ceil() + 4), uy1 = min(H, (qy1 * W).ceil() + 4);
       if (ux1 - ux0 < 8 || uy1 - uy0 < 8) continue;
       if (u.k == 'txt') {
-        var t = cleanText(joinLines(u.lines));
-        // 表情：气泡里有颜色很鲜艳、和气泡底色差别很大的一小块
-        int colorful = 0;
-        final bx0 = (u.x0 * W).toInt(), bx1 = (u.x1 * W).toInt(), by0 = (u.y0 * W).toInt(), by1 = (u.y1 * W).toInt();
-        for (int y = by0 + 2; y < by1 - 2; y += 2) {
-          for (int x = bx0 + 2; x < bx1 - 2; x += 2) {
-            final c = at(x, y);
-            final sat = c.reduce(max) - c.reduce(min);
-            if (sat > 100 && dist(c, u.col) > 160) colorful++;
-          }
-        }
+        // 表情：只在气泡里面、每行文字的末尾找颜色鲜艳的小图案
         final em = mh * W;
-        bool stripped = false;
-        if (colorful > em * em / 4 * 0.12) {
-          final before = t;
-          t = t.replaceAll(RegExp(r'(?<=[\u4e00-\u9fff）)！!？?。，,~～])[A-Za-z0-9@€©®°•·色]{1,3}$'), '');
-          stripped = before != t;
-          if (!t.endsWith('[表情]')) t = '$t[表情]';
+        final inR = u.x1 * W - em * 0.2;
+        final mk = <TL>[];
+        bool anyEmoji = false;
+        for (final l in u.lines) {
+          int colorful = 0;
+          final rx0 = max(u.x0 * W + em * 0.2, l.x1 * W - em * 1.1), rx1 = min(inR, l.x1 * W + em * 1.3);
+          final ry0 = l.y0 * W + 2, ry1 = l.y1 * W - 2;
+          for (double y = ry0; y < ry1; y += 2) {
+            for (double x = rx0; x < rx1; x += 2) {
+              final c = at(x.toInt(), y.toInt());
+              final sat = c.reduce(max) - c.reduce(min);
+              if (sat > 100 && dist(c, u.col) > 150 && dist(c, bg) > 150) colorful++;
+            }
+          }
+          final hit = colorful > em * em * 0.06;
+          anyEmoji = anyEmoji || hit;
+          mk.add(hit ? TL('${l.t}\u0001', l.x0, l.x1, l.y0, l.y1) : l);
         }
+        var t = cleanText(joinLines(mk));
+        final before = t;
+        t = t.replaceAll(RegExp(r'[A-Za-z0-9@€©®°•·色]{0,3}\u0001'), '[表情]');
+        final stripped = anyEmoji && before.replaceAll('\u0001', '[表情]') != t;
         if (u.lines.isEmpty) t = '[表情]';
         final o = Obs('text', u.side, u.y0, u.y1, sure: u.sure, text: t);
         o.truncTop = u.truncTop;
         o.truncBot = u.truncBot;
         o.stripped = stripped;
+        o.x0 = u.x0;
+        o.x1 = u.x1;
         if (u.qlines.isNotEmpty) o.quote = cleanText(joinLines(u.qlines));
         final crop = img.copyCrop(im, x: ux0, y: uy0, width: ux1 - ux0, height: uy1 - uy0);
         final small = crop.width > 480 ? img.copyResize(crop, width: 480) : crop;
@@ -762,6 +819,10 @@ class _HomePageState extends State<HomePage> {
         k++;
         await File(p).writeAsBytes(img.encodeJpg(th, quality: 80));
         final o = Obs('img', u.side, u.y0, u.y1, sure: u.sure, text: '[图片]');
+        o.x0 = u.x0;
+        o.x1 = u.x1;
+        final cap = cleanText(joinLines(u.lines));
+        if (cjkCount(cap) >= 2) o.caption = cap;
         o.truncTop = u.truncTop;
         o.truncBot = u.truncBot;
         o.img = p;
@@ -806,6 +867,14 @@ class _HomePageState extends State<HomePage> {
     for (int i = from; i < clus.length; i++) {
       final c = clus[i];
       if (c.kind != o.kind) continue;
+      final ov = min(c.x1, o.x1) - max(c.x0, o.x0);
+      if (ov < 0.3 * min(c.x1 - c.x0, o.x1 - o.x0)) continue;
+      if (o.kind == 'text') {
+        final ok = c.obs.any((x) =>
+            x.trunc || o.trunc || norm(x.text).length < 2 || norm(o.text).length < 2 || sim(x.text, o.text) >= 0.35);
+        if (!ok) continue;
+      }
+      if (o.sure == 2 && c.obs.any((x) => x.sure == 2 && x.side != o.side)) continue;
       final d = obsDist(o, c);
       if (d < bd) {
         bd = d;
@@ -855,6 +924,9 @@ class _HomePageState extends State<HomePage> {
     if (c.obs.any((o) => o.noBubble)) why.add('没找到气泡');
     if (c.obs.any((o) => o.stripped)) why.add('含表情，已去掉误认的字');
     if (c.drift) why.add('位置对不上，按文字合并');
+    for (final n in c.obs.map((o) => o.note).where((n) => n.isNotEmpty).toSet()) {
+      why.add(n);
+    }
     final qv = <String, int>{};
     for (final o in c.obs) {
       if (o.quote != null && o.quote!.isNotEmpty) qv[o.quote!] = (qv[o.quote!] ?? 0) + 1;
@@ -871,7 +943,14 @@ class _HomePageState extends State<HomePage> {
         crop: bestO.crop,
         flag: why.isNotEmpty,
         why: why.join('；'),
-        y: c.cy);
+        y: c.cy)
+      ..raw = bestO.text
+      ..src = bestO.src
+      ..fx0 = bestO.x0
+      ..fx1 = bestO.x1
+      ..fy0 = bestO.fy0
+      ..fy1 = bestO.fy1
+      ..caption = c.obs.map((o) => o.caption).firstWhere((x) => x != null, orElse: () => null);
   }
 
   Future<void> run() async {
@@ -900,6 +979,8 @@ class _HomePageState extends State<HomePage> {
             final t = Obs(o.kind, o.side, o.y0 + o2, o.y1 + o2, text: o.text);
             t.truncTop = o.truncTop;
             t.truncBot = o.truncBot;
+            t.x0 = o.x0;
+            t.x1 = o.x1;
             if (findClu(clus, t) != null) matched++;
           }
           final bad = r[1] < 0.5 || (matched == 0 && prev.obs.isNotEmpty && fr.obs.isNotEmpty);
@@ -912,13 +993,16 @@ class _HomePageState extends State<HomePage> {
           off = o2;
         }
         for (final o in fr.obs) {
+          o.src = i;
+          o.fy0 = o.y0;
+          o.fy1 = o.y1;
           o.y0 += off;
           o.y1 += off;
           final c = findClu(clus, o);
           if (c != null) {
             c.add(o);
           } else {
-            final nc = Clu(o.kind, o.y0, o.y1);
+            final nc = Clu(o.kind, o.y0, o.y1, o.x0, o.x1);
             nc.add(o);
             clus.add(nc);
             clus.sort((a, b) => a.cy.compareTo(b.cy));
@@ -930,6 +1014,25 @@ class _HomePageState extends State<HomePage> {
       // 相邻重复的时间去掉
       final out = <Msg>[];
       for (final m in res) {
+        if (m.kind == 'text' && norm(m.t).length >= 5) {
+          int j = -1;
+          for (int k = out.length - 1; k >= max(0, out.length - 8); k--) {
+            final a = out[k];
+            if (a.kind == 'text' && a.s == m.s && sim(a.t, m.t) >= 0.82) {
+              j = k;
+              break;
+            }
+          }
+          if (j >= 0) {
+            final a = out[j];
+            if (norm(m.t).length > norm(a.t).length) {
+              a.t = m.t;
+              a.raw = m.raw;
+            }
+            a.quote ??= m.quote;
+            continue;
+          }
+        }
         if (m.kind == 'sys' && out.isNotEmpty && out.last.kind == 'sys' && norm(out.last.t) == norm(m.t)) continue;
         out.add(m);
       }
@@ -943,6 +1046,49 @@ class _HomePageState extends State<HomePage> {
     setState(() => busy = false);
   }
 
+  Map<Msg, int> numbers() {
+    final r = <Msg, int>{};
+    int n = 0;
+    for (final x in msgs) {
+      if (x.kind == 'text' || x.kind == 'img') r[x] = ++n;
+    }
+    return r;
+  }
+
+  String markdown() {
+    final no = numbers();
+    final b = StringBuffer();
+    b.writeln('# 与${nm('other')}的聊天记录');
+    b.writeln();
+    b.writeln('- 参与者：**${nm('me')}**（我，记录整理者）、**${nm('other')}**（对方）');
+    b.writeln('- 共 ${countMsgs()} 条消息，按时间先后排列；每条有编号，分析时请引用编号，例如“（#12）”');
+    b.writeln('- 标记：`[表情]` 表情符号；`[图片N]` 第 N 张图片；`↳ 引用` 这条消息回复的那句话；`⚠` 识别可能不准');
+    b.writeln('- 以下为原始聊天转录，未做润色');
+    b.writeln();
+    int imgN = 0;
+    for (final x in msgs) {
+      if (x.kind == 'gap') {
+        b.writeln('> ⚠ 此处录屏画面不连续，可能缺少消息');
+        b.writeln();
+        continue;
+      }
+      if (x.kind == 'sys') {
+        b.writeln('*— ${x.t} —*');
+        b.writeln();
+        continue;
+      }
+      var t = x.t;
+      if (x.kind == 'img') {
+        imgN++;
+        t = '[图片$imgN]${x.caption != null ? '（图中文字：${x.caption}）' : ''}';
+      }
+      b.writeln('**#${no[x]} ${nm(x.s)}**：$t${x.flag ? ' ⚠' : ''}');
+      if (x.quote != null) b.writeln('> ↳ 引用：${x.quote}');
+      b.writeln();
+    }
+    return b.toString();
+  }
+
   int countMsgs() => msgs.where((m) => m.kind == 'text' || m.kind == 'img').length;
 
   String nm(String s) => s == 'me'
@@ -953,13 +1099,19 @@ class _HomePageState extends State<HomePage> {
 
   String plain() {
     final b = StringBuffer();
+    if (purpose == '给AI分析') {
+      b.writeln('【聊天记录】参与者：${nm('me')}（我）、${nm('other')}（对方）。共 ${countMsgs()} 条。');
+      b.writeln('说明：[表情]=表情符号，[图片]=对方或我发的图片，↳ 引用=这条消息回复的是哪句话，⚠=识别不确定。');
+      b.writeln();
+    }
     for (final m in msgs) {
       if (m.kind == 'gap') continue;
       if (m.kind == 'sys') {
         b.writeln('—— ${m.t} ——');
         continue;
       }
-      b.writeln('${nm(m.s)}：${m.t}');
+      b.writeln('${nm(m.s)}：${m.t}${purpose == '给AI分析' && m.flag ? ' ⚠' : ''}');
+      if (m.caption != null) b.writeln('    （图中文字：${m.caption}）');
       if (m.quote != null) b.writeln('    ↳ 引用：${m.quote}');
     }
     return b.toString();
@@ -986,13 +1138,14 @@ class _HomePageState extends State<HomePage> {
     body.write('<w:p>${run('与${otherCtl.text}的聊天记录', b: true, size: 32)}</w:p>');
     body.write('<w:p>${run('由截图整理，共 ${countMsgs()} 条消息 · ${DateTime.now().toString().substring(0, 16)}', color: '888888', size: 18)}</w:p>');
     int n = 0;
+    final nos = numbers();
     for (final mm in msgs) {
       if (mm.kind == 'gap') continue;
       if (mm.kind == 'sys') {
         body.write('<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${run(mm.t, color: '888888', size: 18)}</w:p>');
         continue;
       }
-      final who = run('${nm(mm.s)}：', b: true, color: mm.s == 'me' ? '7B3FA0' : '333333');
+      final who = run('#${nos[mm]} ${nm(mm.s)}：', b: true, color: mm.s == 'me' ? '7B3FA0' : '333333');
       if (mm.kind == 'img' && mm.img != null && File(mm.img!).existsSync()) {
         n++;
         final bytes = await File(mm.img!).readAsBytes();
@@ -1007,6 +1160,22 @@ class _HomePageState extends State<HomePage> {
         body.write('<w:p>$who</w:p><w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$cx" cy="$cy"/><wp:docPr id="$n" name="Picture $n"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="$n" name="image$n.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rImg$n"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$cx" cy="$cy"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>');
       } else {
         body.write('<w:p>$who${run(mm.t)}</w:p>');
+        if (purpose == '留证据' && mm.crop != null && File(mm.crop!).existsSync()) {
+          n++;
+          final bytes = await File(mm.crop!).readAsBytes();
+          final ci = img.decodeImage(bytes);
+          arc.addFile(ArchiveFile('word/media/image$n.jpg', bytes.length, bytes));
+          rels.write('<Relationship Id="rImg$n" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image$n.jpg"/>');
+          const cx = 2743200;
+          final cy = ci == null ? 548640 : (cx * ci.height / max(ci.width, 1)).round();
+          body.write('<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$cx" cy="$cy"/><wp:docPr id="$n" name="Picture $n"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="$n" name="image$n.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rImg$n"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$cx" cy="$cy"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>');
+          if (mm.raw.isNotEmpty && mm.raw != mm.t) {
+            body.write('<w:p>${run('（识别原文：${mm.raw}；已人工修改）', color: '999999', size: 16)}</w:p>');
+          }
+        }
+      }
+      if (mm.caption != null) {
+        body.write('<w:p><w:pPr><w:ind w:left="480"/></w:pPr>${run('图中文字：${mm.caption}', color: '999999', size: 18)}</w:p>');
       }
       if (mm.quote != null) {
         body.write('<w:p><w:pPr><w:ind w:left="480"/></w:pPr>${run('↳ 引用：${mm.quote}', color: '999999', size: 18)}</w:p>');
@@ -1025,6 +1194,13 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> share(String ext) async {
     if (msgs.isEmpty) return;
+    if (ext == 'md') {
+      final dir = await getTemporaryDirectory();
+      final f = File('${dir.path}/${fname('md')}');
+      await f.writeAsString(markdown());
+      await Share.shareXFiles([XFile(f.path)], text: '聊天记录');
+      return;
+    }
     if (ext == 'doc') {
       await shareDocx();
       return;
@@ -1053,19 +1229,98 @@ class _HomePageState extends State<HomePage> {
 
 
   Future<void> copyAll() async {
-    await Clipboard.setData(ClipboardData(text: plain()));
+    await Clipboard.setData(ClipboardData(text: purpose == '给AI分析' ? markdown() : plain()));
     if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制，可直接粘贴给 AI')));
+  }
+
+  Future<void> showFrame(Msg x) async {
+    if (x.src < 0 || x.src >= files.length || !File(files[x.src].path).existsSync()) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('找不到这条消息所在的截图')));
+      return;
+    }
+    await showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        insetPadding: const EdgeInsets.all(8),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Padding(padding: const EdgeInsets.all(8), child: Text('第 ${x.src + 1} 张截图（红框是这条消息）')),
+          Flexible(
+            child: SingleChildScrollView(
+              child: LayoutBuilder(builder: (c, cons) {
+                final w = cons.maxWidth;
+                return Stack(children: [
+                  Image.file(File(files[x.src].path), width: w, fit: BoxFit.fitWidth),
+                  Positioned(
+                    left: x.fx0 * w - 4,
+                    top: x.fy0 * w - 4,
+                    width: (x.fx1 - x.fx0) * w + 8,
+                    height: (x.fy1 - x.fy0) * w + 8,
+                    child: Container(decoration: BoxDecoration(border: Border.all(color: Colors.red, width: 3))),
+                  ),
+                ]);
+              }),
+            ),
+          ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+        ]),
+      ),
+    );
+  }
+
+  void mergeNext(int i) {
+    int j = i + 1;
+    while (j < msgs.length && (msgs[j].kind == 'sys' || msgs[j].kind == 'gap')) {
+      j++;
+    }
+    if (j >= msgs.length) return;
+    setState(() {
+      final a = msgs[i], b = msgs[j];
+      a.t = joinT(a.t, b.t);
+      a.raw = joinT(a.raw, b.raw);
+      a.quote ??= b.quote;
+      a.flag = a.flag || b.flag;
+      msgs.removeAt(j);
+    });
+    saveRecord();
   }
 
   Future<void> edit(int i) async {
     final c = TextEditingController(text: msgs[i].t);
     final q = TextEditingController(text: msgs[i].quote ?? '');
+    String kind = msgs[i].kind == 'sys' ? (msgs[i].t.startsWith('[平台提示]') ? 'tip' : 'time') : msgs[i].kind;
     final r = await showDialog<List<String>>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (_) => StatefulBuilder(builder: (ctx, setS) => AlertDialog(
         title: const Text('修改'),
         content: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
+            DropdownButton<String>(
+              value: kind,
+              isExpanded: true,
+              items: const [
+                DropdownMenuItem(value: 'text', child: Text('类型：文字消息')),
+                DropdownMenuItem(value: 'img', child: Text('类型：图片 / 贴图')),
+                DropdownMenuItem(value: 'tip', child: Text('类型：平台提示（不算消息）')),
+                DropdownMenuItem(value: 'time', child: Text('类型：时间')),
+              ],
+              onChanged: (v) => setS(() => kind = v!),
+            ),
+            Wrap(spacing: 4, children: [
+              TextButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    showFrame(msgs[i]);
+                  },
+                  icon: const Icon(Icons.image_search, size: 18),
+                  label: const Text('看整张截图')),
+              TextButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    mergeNext(i);
+                  },
+                  icon: const Icon(Icons.merge, size: 18),
+                  label: const Text('和下一条合并')),
+            ]),
             if (msgs[i].crop != null && File(msgs[i].crop!).existsSync()) Image.file(File(msgs[i].crop!)),
             const SizedBox(height: 8),
             TextField(controller: c, maxLines: null, autofocus: true, decoration: const InputDecoration(labelText: '内容')),
@@ -1074,13 +1329,25 @@ class _HomePageState extends State<HomePage> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(context, [c.text, q.text]), child: const Text('确定')),
+          FilledButton(onPressed: () => Navigator.pop(context, [c.text, q.text, kind]), child: const Text('确定')),
         ],
-      ),
+      )),
     );
     if (r != null) {
       setState(() {
-        msgs[i].t = r[0];
+        var t = r[0];
+        final k = r[2];
+        if (k == 'tip' || k == 'time') {
+          if (k == 'tip' && !t.startsWith('[平台提示]')) t = '[平台提示] $t';
+          if (k == 'time') t = t.replaceFirst('[平台提示] ', '');
+          msgs[i].kind = 'sys';
+          msgs[i].s = 'sys';
+        } else {
+          if (msgs[i].s == 'sys') msgs[i].s = msgs[i].fx0 < 1 - msgs[i].fx1 ? 'other' : 'me';
+          msgs[i].kind = k;
+          t = t.replaceFirst('[平台提示] ', '');
+        }
+        msgs[i].t = t;
         msgs[i].quote = r[1].trim().isEmpty ? null : r[1].trim();
         msgs[i].flag = false;
       });
@@ -1122,6 +1389,7 @@ class _HomePageState extends State<HomePage> {
     final cs = Theme.of(context).colorScheme;
     final nf = msgs.where((m) => m.flag).length;
     final idx = [for (int i = 0; i < msgs.length; i++) if (!onlyFlag || msgs[i].flag) i];
+    final nos = numbers();
     return Scaffold(
       appBar: AppBar(
         title: const Text('聊天截图转文档'),
@@ -1133,6 +1401,7 @@ class _HomePageState extends State<HomePage> {
             itemBuilder: (_) => const [
               PopupMenuItem(value: 'doc', child: Text('导出 Word')),
               PopupMenuItem(value: 'txt', child: Text('导出 TXT')),
+              PopupMenuItem(value: 'md', child: Text('导出 Markdown（给 AI）')),
               PopupMenuItem(value: 'copy', child: Text('复制全部文字')),
               PopupMenuItem(value: 'zip', child: Text('打包下载全部截图')),
             ],
@@ -1212,6 +1481,22 @@ class _HomePageState extends State<HomePage> {
             Expanded(child: TextField(controller: meCtl, decoration: const InputDecoration(labelText: '我的名字'), onChanged: (_) => setState(() {}))),
           ]),
           const SizedBox(height: 8),
+          Row(children: [
+            const Text('用途：'),
+            for (final p in ['存档', '给AI分析', '留证据'])
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(label: Text(p), selected: purpose == p, onSelected: (_) => setState(() => purpose = p)),
+              ),
+          ]),
+          Text(
+              purpose == '存档'
+                  ? 'Word 里带聊天图片，适合保存回看'
+                  : purpose == '给AI分析'
+                      ? '推荐“复制全部”或导出 Markdown：带编号、说话人、引用和图片标记，直接发给 AI；让 AI 引用编号，就能回来查原话'
+                      : 'Word 里每条消息下附原图截图；修改过的保留识别原文。建议同时“打包截图”保存原图',
+              style: const TextStyle(fontSize: 12, color: Colors.grey)),
+          const SizedBox(height: 8),
           FilledButton(
             onPressed: busy || files.isEmpty ? null : run,
             child: Padding(padding: const EdgeInsets.all(12), child: Text(busy ? '识别中…' : '② 开始识别', style: const TextStyle(fontSize: 16))),
@@ -1224,11 +1509,14 @@ class _HomePageState extends State<HomePage> {
               FilterChip(label: const Text('显示原图对照'), selected: showOrig, onSelected: (v) => setState(() => showOrig = v)),
             ]),
           const Divider(),
-          for (final i in idx) _bubble(i, cs),
+          for (final i in idx) _bubble(i, cs, nos[msgs[i]]),
           if (msgs.isNotEmpty)
             Wrap(spacing: 8, children: [
               FilledButton(onPressed: () => share('doc'), child: const Text('导出 Word')),
-              OutlinedButton(onPressed: () => share('txt'), child: const Text('导出 TXT')),
+              if (purpose == '给AI分析')
+                FilledButton(onPressed: () => share('md'), child: const Text('导出 Markdown'))
+              else
+                OutlinedButton(onPressed: () => share('txt'), child: const Text('导出 TXT')),
               OutlinedButton(onPressed: copyAll, child: const Text('复制全部')),
             ]),
           const SizedBox(height: 40),
@@ -1237,7 +1525,7 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _bubble(int i, ColorScheme cs) {
+  Widget _bubble(int i, ColorScheme cs, [int? no]) {
     final m = msgs[i];
     final warn = m.flag
         ? Padding(
@@ -1282,7 +1570,7 @@ class _HomePageState extends State<HomePage> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
         decoration: BoxDecoration(color: me ? cs.primaryContainer : Colors.grey.shade300, borderRadius: BorderRadius.circular(6)),
-        child: Text(nm(m.s), style: const TextStyle(fontSize: 12)),
+        child: Text('${no != null ? '#$no ' : ''}${nm(m.s)}', style: const TextStyle(fontSize: 12)),
       ),
     );
     final bub = Flexible(
@@ -1302,7 +1590,10 @@ class _HomePageState extends State<HomePage> {
               ),
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 if (m.kind == 'img' && m.img != null && File(m.img!).existsSync())
-                  ClipRRect(borderRadius: BorderRadius.circular(6), child: Image.file(File(m.img!), width: 150))
+                  Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    ClipRRect(borderRadius: BorderRadius.circular(6), child: Image.file(File(m.img!), width: 150)),
+                    if (m.caption != null) Text('图中文字：${m.caption}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                  ])
                 else
                   Text(m.t, style: const TextStyle(fontSize: 15)),
                 if (m.quote != null)
