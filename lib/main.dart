@@ -424,7 +424,7 @@ class _HomePageState extends State<HomePage> {
       }
       return t / 64 < 18 ? 1 : 0;
     }
-    return msim(a, b);
+    return sim(a.t, b.t);
   }
 
   double sim(String a, String b) {
