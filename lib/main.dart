@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -5,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image/image.dart' as img;
+import 'package:archive/archive_io.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -30,7 +32,11 @@ class MyApp extends StatelessWidget {
 class Msg {
   String s;
   String t;
-  Msg(this.s, this.t);
+  double y;
+  String? img; // 聊天里图片的缩略图
+  int iw, ih;
+  List<int>? sig;
+  Msg(this.s, this.t, {this.y = 0, this.img, this.iw = 0, this.ih = 0, this.sig});
 }
 
 class Line {
@@ -126,7 +132,8 @@ class _HomePageState extends State<HomePage> {
       List<int>? last;
       final stamp = DateTime.now().millisecondsSinceEpoch;
       int n = 0;
-      for (int t = 0; t <= dur; t += 500) {
+      List<int>? prevSample;
+      for (int t = 0; t <= dur; t += 300) {
         setState(() => prog = '正在从视频取画面 ${t * 100 ~/ max(dur, 1)}%（已取 ${out.length} 张）');
         String p;
         try {
@@ -146,7 +153,10 @@ class _HomePageState extends State<HomePage> {
         final im = img.decodeImage(await File(p).readAsBytes());
         if (im == null) continue;
         final sig = signature(im);
-        if (last != null && sigDiff(sig, last) < 4) continue; // 画面没动，跳过
+        final moving = prevSample != null && sigDiff(sig, prevSample) > 2.5; // 正在滑动，画面会糊
+        prevSample = sig;
+        if (moving) continue;
+        if (last != null && sigDiff(sig, last) < 6) continue; // 和上一张几乎一样，跳过
         last = sig;
         out.add(XFile(p));
       }
@@ -208,6 +218,7 @@ class _HomePageState extends State<HomePage> {
         final t = l.text.trim();
         if (t.isEmpty) continue;
         if (r.top < top || r.bottom > bot) continue; // 顶部/底部界面 或 被截断的行
+        if (isQuote(t)) continue; // Soul 的“引用回复”小字
         var c = px(im, r.left - 8, r.center.dy);
         if (dist(c, bg) < 25) c = px(im, r.right + 8, r.center.dy);
         lines.add(Line(t, r, c));
@@ -282,10 +293,83 @@ class _HomePageState extends State<HomePage> {
           dist(l.c, prev.c) < 40) {
         out.last.t = join(out.last.t, l.t);
       } else {
-        out.add(Msg(l.s, l.t));
+        out.add(Msg(l.s, l.t, y: l.r.top));
       }
       prev = l;
     }
+
+    // ===== 找出聊天里互相发的图片，存成缩略图 =====
+    try {
+      final c = max(8, (W / 54).round());
+      final gw = (W / c).floor(), gh = (H / c).floor();
+      final busyC = List<bool>.filled(gw * gh, false);
+      final txt = kept.map((l) => l.r.inflate(c * 0.6)).toList();
+      for (int gy = 0; gy < gh; gy++) {
+        final y0 = gy * c.toDouble();
+        if (y0 < top || y0 + c > bot) continue;
+        for (int gx = 0; gx < gw; gx++) {
+          final x0 = gx * c.toDouble();
+          if (x0 < W * 0.17 || x0 + c > W * 0.83) continue; // 头像那一列
+          final cellR = Rect.fromLTWH(x0, y0, c.toDouble(), c.toDouble());
+          if (txt.any((r) => r.overlaps(cellR))) continue;
+          final ls = <double>[];
+          for (int sy = 0; sy < 3; sy++) {
+            for (int sx = 0; sx < 3; sx++) {
+              final p = px(im, x0 + c * (sx + 0.5) / 3, y0 + c * (sy + 0.5) / 3);
+              ls.add((p[0] + p[1] + p[2]) / 3);
+            }
+          }
+          final mean = ls.reduce((a, b) => a + b) / ls.length;
+          final varr = ls.map((v) => (v - mean) * (v - mean)).reduce((a, b) => a + b) / ls.length;
+          if (varr > 120) busyC[gy * gw + gx] = true;
+        }
+      }
+      final seen = List<bool>.filled(gw * gh, false);
+      final dir = await getTemporaryDirectory();
+      int k = 0;
+      for (int s0 = 0; s0 < gw * gh; s0++) {
+        if (!busyC[s0] || seen[s0]) continue;
+        final st = [s0];
+        seen[s0] = true;
+        int n = 0, x0 = 1 << 30, x1 = -1, y0 = 1 << 30, y1 = -1;
+        while (st.isNotEmpty) {
+          final cc = st.removeLast();
+          final cx = cc % gw, cy = cc ~/ gw;
+          n++;
+          x0 = min(x0, cx); x1 = max(x1, cx); y0 = min(y0, cy); y1 = max(y1, cy);
+          for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+              final nx = cx + dx, ny = cy + dy;
+              if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+              final ni = ny * gw + nx;
+              if (busyC[ni] && !seen[ni]) { seen[ni] = true; st.add(ni); }
+            }
+          }
+        }
+        final bx0 = x0 * c.toDouble(), bx1 = (x1 + 1) * c.toDouble(), by0 = y0 * c.toDouble(), by1 = (y1 + 1) * c.toDouble();
+        final bw = bx1 - bx0, bh = by1 - by0;
+        if (bw < W * 0.15 || bh < H * 0.06) continue;
+        if (by0 < top + c || by1 > bot - c) continue; // 被截断的图片，等下一帧完整的
+        if (n / ((x1 - x0 + 1) * (y1 - y0 + 1)) < 0.6) continue; // 只是文字气泡
+        final box = Rect.fromLTRB(bx0, by0, bx1, by1);
+        if (kept.any((l) => box.contains(l.r.center))) continue; // 文字气泡，不是图片
+        final crop = img.copyCrop(im, x: bx0.toInt(), y: by0.toInt(), width: bw.toInt(), height: bh.toInt());
+        final th = img.copyResize(crop, width: min(360, crop.width));
+        final small = img.copyResize(crop, width: 8, height: 8);
+        final sig = <int>[];
+        for (int yy = 0; yy < 8; yy++) {
+          for (int xx = 0; xx < 8; xx++) {
+            final p = small.getPixel(xx, yy);
+            sig.add(((p.r + p.g + p.b) / 3).round());
+          }
+        }
+        final path = '${dir.path}/img_${DateTime.now().microsecondsSinceEpoch}_$k.jpg';
+        k++;
+        await File(path).writeAsBytes(img.encodeJpg(th, quality: 80));
+        out.add(Msg(box.center.dx / W > 0.5 ? 'me' : 'other', '[图片]', y: by0, img: path, iw: th.width, ih: th.height, sig: sig));
+      }
+      out.sort((a, b) => a.y.compareTo(b.y));
+    } catch (_) {}
     return out;
   }
 
@@ -305,27 +389,110 @@ class _HomePageState extends State<HomePage> {
     return same / max(a.length, b.length) > 0.8;
   }
 
+
+  bool isQuote(String t) {
+    final names = <String>{otherCtl.text.trim(), meCtl.text.trim()}..removeWhere((e) => e.isEmpty || e == '我' || e == '对方');
+    for (final n in names) {
+      if (t.startsWith('$n:') || t.startsWith('$n：')) return true;
+    }
+    if (RegExp(r'^[^\s:：]{1,10}\s?[:：]\s?.{2,}').hasMatch(t) && (t.endsWith('...') || t.endsWith('…'))) return true;
+    if (RegExp(r'^[A-Za-z0-9_]{2,12}\s?[:：]\s').hasMatch(t)) return true;
+    return false;
+  }
+
+  int lev(String a, String b) {
+    if (a.isEmpty) return b.length;
+    if (b.isEmpty) return a.length;
+    var prev = List<int>.generate(b.length + 1, (i) => i);
+    for (int i = 1; i <= a.length; i++) {
+      final cur = List<int>.filled(b.length + 1, 0);
+      cur[0] = i;
+      for (int j = 1; j <= b.length; j++) {
+        cur[j] = [prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)].reduce(min);
+      }
+      prev = cur;
+    }
+    return prev[b.length];
+  }
+
+  double msim(Msg a, Msg b) {
+    if (a.img != null || b.img != null) {
+      if (a.sig == null || b.sig == null) return 0;
+      int t = 0;
+      for (int i = 0; i < 64; i++) {
+        t += (a.sig![i] - b.sig![i]).abs();
+      }
+      return t / 64 < 18 ? 1 : 0;
+    }
+    return msim(a, b);
+  }
+
+  double sim(String a, String b) {
+    a = norm(a);
+    b = norm(b);
+    if (a.isEmpty || b.isEmpty) return 0;
+    if (a == b) return 1;
+    final s = a.length < b.length ? a : b, l = a.length < b.length ? b : a;
+    if (s.length >= 4 && l.contains(s)) return 0.9;
+    return 1 - lev(a, b) / max(a.length, b.length);
+  }
+
   /// 前后两张截图的重叠部分去重
   List<Msg> mergeInto(List<Msg> all, List<Msg> neu) {
-    final maxK = [all.length, neu.length, 20].reduce(min);
-    for (int k = maxK; k >= 1; k--) {
-      bool ok = true;
-      for (int i = 0; i < k; i++) {
-        final a = all[all.length - k + i], b = neu[i];
-        if (a.s != b.s || !similar(a.t, b.t)) {
-          ok = false;
-          break;
+    if (all.isEmpty) return [...neu];
+    if (neu.isEmpty) return all;
+    // 新画面里的每一条，看能不能在最近 40 条里找到“同一条”（允许错别字）
+    final win = min(all.length, 40);
+    final base = all.length - win;
+    int bestStart = -1, bestScore = 0;
+    for (int st = base; st < all.length; st++) {
+      int score = 0, miss = 0;
+      for (int k = 0; st + k < all.length && k < neu.length; k++) {
+        final a = all[st + k], b = neu[k];
+        if (msim(a, b) >= 0.6 && (a.s == b.s || a.s == 'sys' || b.s == 'sys')) {
+          score++;
+        } else {
+          miss++;
+          if (miss > 2) break;
         }
       }
-      if (ok) {
-        for (int j = 0; j < k; j++) {
-          final a = all[all.length - k + j], b = neu[j];
-          if (norm(b.t).length > norm(a.t).length) a.t = b.t;
-        }
-        return [...all, ...neu.sublist(k)];
+      if (score > bestScore) {
+        bestScore = score;
+        bestStart = st;
       }
     }
-    return [...all, ...neu];
+    if (bestStart < 0 || bestScore == 0) return [...all, ...neu];
+    // 对齐后：重叠部分取更长/更像正确的版本，剩下的追加
+    final overlap = all.length - bestStart;
+    final res = [...all];
+    int k = 0;
+    for (; k < overlap && k < neu.length; k++) {
+      final a = res[bestStart + k], b = neu[k];
+      if (msim(a, b) >= 0.6 && norm(b.t).length > norm(a.t).length) a.t = b.t;
+    }
+    // 跳过新画面里和已有内容重复的条目
+    for (; k < neu.length; k++) {
+      final b = neu[k];
+      final dup = res.sublist(max(0, res.length - 8)).any((a) => a.s == b.s && msim(a, b) >= 0.75);
+      if (!dup) res.add(b);
+    }
+    return res;
+  }
+
+  /// 最后再清一遍：相隔不远的重复消息去掉
+  List<Msg> finalClean(List<Msg> all) {
+    final out = <Msg>[];
+    for (final m in all) {
+      final recent = out.sublist(max(0, out.length - 12));
+      final dupIdx = recent.indexWhere((a) => a.s == m.s && msim(a, m) >= 0.8);
+      if (dupIdx >= 0) {
+        final a = recent[dupIdx];
+        if (norm(m.t).length > norm(a.t).length) a.t = m.t;
+        continue;
+      }
+      out.add(m);
+    }
+    return out;
   }
 
   Future<void> run() async {
@@ -342,7 +509,7 @@ class _HomePageState extends State<HomePage> {
         all = mergeInto(all, await ocrOne(files[i].path));
       }
       setState(() {
-        msgs = all;
+        msgs = finalClean(all);
         prog = '完成：共 ${msgs.length} 条。点名字可切换“我/对方”，点文字可修改。';
       });
     } catch (e) {
@@ -366,8 +533,60 @@ class _HomePageState extends State<HomePage> {
     return '聊天记录_${otherCtl.text}_${d.month}${d.day}_${d.hour}${d.minute}.$ext';
   }
 
+
+  Future<void> shareDocx() async {
+    final arc = Archive();
+    void addS(String n, String s) {
+      final b = utf8.encode(s);
+      arc.addFile(ArchiveFile(n, b.length, b));
+    }
+
+    String run(String t, {bool b = false, String? color, int? size}) =>
+        '<w:r><w:rPr><w:rFonts w:eastAsia="微软雅黑"/>${b ? '<w:b/>' : ''}${color != null ? '<w:color w:val="$color"/>' : ''}${size != null ? '<w:sz w:val="$size"/>' : ''}</w:rPr><w:t xml:space="preserve">${esc(t)}</w:t></w:r>';
+    final body = StringBuffer();
+    final rels = StringBuffer();
+    body.write('<w:p>${run('与${otherCtl.text}的聊天记录', b: true, size: 32)}</w:p>');
+    body.write('<w:p>${run('由截图整理，共 ${msgs.length} 条 · ${DateTime.now().toString().substring(0, 16)}', color: '888888', size: 18)}</w:p>');
+    int n = 0;
+    for (final mm in msgs) {
+      if (mm.s == 'sys') {
+        body.write('<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${run(mm.t, color: '888888', size: 18)}</w:p>');
+        continue;
+      }
+      final who = run('${nm(mm.s)}：', b: true, color: mm.s == 'me' ? '7B3FA0' : '333333');
+      if (mm.img != null && File(mm.img!).existsSync()) {
+        n++;
+        final bytes = await File(mm.img!).readAsBytes();
+        arc.addFile(ArchiveFile('word/media/image$n.jpg', bytes.length, bytes));
+        rels.write('<Relationship Id="rImg$n" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image$n.jpg"/>');
+        int cx = 1828800; // 宽 5 厘米
+        int cy = (cx * mm.ih / max(mm.iw, 1)).round();
+        if (cy > 2743200) {
+          cx = (cx * 2743200 / cy).round();
+          cy = 2743200;
+        }
+        body.write('<w:p>$who</w:p><w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$cx" cy="$cy"/><wp:docPr id="$n" name="Picture $n"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="$n" name="image$n.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rImg$n"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$cx" cy="$cy"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>');
+      } else {
+        body.write('<w:p>$who${run(mm.t)}</w:p>');
+      }
+    }
+    addS('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+    addS('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+    addS('word/_rels/document.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">$rels</Relationships>');
+    addS('word/document.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>$body<w:sectPr/></w:body></w:document>');
+    final data = ZipEncoder().encode(arc)!;
+    final dir = await getTemporaryDirectory();
+    final f = File('${dir.path}/${fname('docx')}');
+    await f.writeAsBytes(data);
+    await Share.shareXFiles([XFile(f.path)], text: '聊天记录');
+  }
+
   Future<void> share(String ext) async {
     if (msgs.isEmpty) return;
+    if (ext == 'doc') {
+      await shareDocx();
+      return;
+    }
     String content;
     if (ext == 'txt') {
       content = '\uFEFF${plain()}';
@@ -386,6 +605,23 @@ class _HomePageState extends State<HomePage> {
     final f = File('${dir.path}/${fname(ext)}');
     await f.writeAsString(content);
     await Share.shareXFiles([XFile(f.path)], text: '聊天记录');
+  }
+
+
+  Future<void> shareImagesZip() async {
+    if (files.isEmpty) return;
+    setState(() => prog = '正在打包 ${files.length} 张图片…');
+    final dir = await getTemporaryDirectory();
+    final d = DateTime.now();
+    final path = '${dir.path}/聊天截图_${otherCtl.text}_${d.month}${d.day}_${d.hour}${d.minute}.zip';
+    final enc = ZipFileEncoder();
+    enc.create(path);
+    for (int i = 0; i < files.length; i++) {
+      await enc.addFile(File(files[i].path), '${(i + 1).toString().padLeft(3, '0')}.jpg');
+    }
+    await enc.close();
+    setState(() => prog = '已打包 ${files.length} 张，选择保存位置或发送。');
+    await Share.shareXFiles([XFile(path)], text: '聊天截图');
   }
 
   Future<void> copyAll() async {
@@ -418,11 +654,12 @@ class _HomePageState extends State<HomePage> {
         actions: [
           PopupMenuButton<String>(
             icon: const Icon(Icons.ios_share),
-            onSelected: (v) => v == 'copy' ? copyAll() : share(v),
+            onSelected: (v) => v == 'copy' ? copyAll() : v == 'zip' ? shareImagesZip() : share(v),
             itemBuilder: (_) => const [
               PopupMenuItem(value: 'doc', child: Text('导出 Word')),
               PopupMenuItem(value: 'txt', child: Text('导出 TXT')),
               PopupMenuItem(value: 'copy', child: Text('复制全部文字')),
+              PopupMenuItem(value: 'zip', child: Text('打包下载全部截图')),
             ],
           ),
         ],
@@ -479,7 +716,12 @@ class _HomePageState extends State<HomePage> {
                 ],
               ),
             ),
-          if (files.isNotEmpty) const Text('长按缩略图拖动可调整顺序', style: TextStyle(fontSize: 12, color: Colors.grey)),
+          if (files.isNotEmpty)
+            Row(children: [
+              const Expanded(child: Text('长按缩略图拖动可调整顺序', style: TextStyle(fontSize: 12, color: Colors.grey))),
+              TextButton.icon(onPressed: busy ? null : shareImagesZip, icon: const Icon(Icons.archive, size: 18), label: const Text('打包下载截图')),
+              TextButton(onPressed: busy ? null : () => setState(() { files = []; msgs = []; prog = ''; }), child: const Text('清空')),
+            ]),
           const SizedBox(height: 8),
           Row(children: [
             const Text('聊天软件：'),
@@ -550,7 +792,7 @@ class _HomePageState extends State<HomePage> {
     );
     final bub = Flexible(
       child: GestureDetector(
-        onTap: () => edit(i),
+        onTap: m.img != null ? null : () => edit(i),
         child: Container(
           margin: const EdgeInsets.symmetric(horizontal: 6),
           padding: const EdgeInsets.all(10),
@@ -559,7 +801,9 @@ class _HomePageState extends State<HomePage> {
             border: Border.all(color: Colors.grey.shade300),
             borderRadius: BorderRadius.circular(10),
           ),
-          child: Text(m.t, style: const TextStyle(fontSize: 15)),
+          child: m.img != null
+              ? ClipRRect(borderRadius: BorderRadius.circular(6), child: Image.file(File(m.img!), width: 150))
+              : Text(m.t, style: const TextStyle(fontSize: 15)),
         ),
       ),
     );
