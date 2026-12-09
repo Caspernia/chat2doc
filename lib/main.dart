@@ -11,9 +11,12 @@ import 'package:get_thumbnail_video/video_thumbnail.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
+import 'package:onnxruntime/onnxruntime.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
+
+const appVer = 'v14';
 
 void main() => runApp(const MyApp());
 
@@ -41,13 +44,15 @@ class Msg {
   String why;
   double y;
   String raw = ''; // 识别原文（修改不会覆盖）
+  List<String> more = []; // 同一条里并排的其他图片
+  Set<int> srcs = {}; // 在哪几张截图里出现过（不保存）
   int src = -1; // 来自第几张截图
   double fx0 = 0, fx1 = 0, fy0 = 0, fy1 = 0; // 在那张截图里的位置
   String? caption; // 图片里的文字
   Msg(this.s, this.t,
       {this.kind = 'text', this.quote, this.img, this.iw = 0, this.ih = 0, this.crop, this.flag = false, this.why = '', this.y = 0});
   Map<String, dynamic> toJson() =>
-      {'s': s, 't': t, 'raw': raw, 'src': src, 'fr': [fx0, fx1, fy0, fy1], 'cap': caption, 'k': kind, 'q': quote, 'img': img, 'iw': iw, 'ih': ih, 'crop': crop, 'f': flag, 'w': why};
+      {'s': s, 't': t, 'more': more, 'raw': raw, 'src': src, 'fr': [fx0, fx1, fy0, fy1], 'cap': caption, 'k': kind, 'q': quote, 'img': img, 'iw': iw, 'ih': ih, 'crop': crop, 'f': flag, 'w': why};
   static Msg fromJson(Map<String, dynamic> j) => Msg(j['s'] ?? 'other', j['t'] ?? '',
       kind: j['k'] ?? (j['img'] != null ? 'img' : (j['s'] == 'sys' ? 'sys' : 'text')),
       quote: j['q'],
@@ -59,6 +64,7 @@ class Msg {
       why: j['w'] ?? '')
     ..raw = j['raw'] ?? (j['t'] ?? '')
     ..caption = j['cap']
+    ..more = List<String>.from(j['more'] ?? [])
     ..src = j['src'] ?? -1
     ..fx0 = ((j['fr'] ?? [0, 0, 0, 0])[0] as num).toDouble()
     ..fx1 = ((j['fr'] ?? [0, 0, 0, 0])[1] as num).toDouble()
@@ -85,6 +91,8 @@ class Obs {
   double fy0 = 0, fy1 = 0;
   String note = '';
   String? caption;
+  List<String> more = [];
+  bool bare = false; // 没有文字的小块（可能是表情，也可能是界面碎片）
   Obs(this.kind, this.side, this.y0, this.y1, {this.sure = 0, this.text = ''});
   double get cy => (y0 + y1) / 2;
   bool get trunc => truncTop || truncBot;
@@ -125,6 +133,7 @@ class Blob {
 
 class TL {
   final String t;
+  double conf = 1;
   final double x0, x1, y0, y1;
   TL(this.t, this.x0, this.x1, this.y0, this.y1);
   double get h => y1 - y0;
@@ -244,6 +253,91 @@ List<double> estShift(FrameRes a, FrameRes b) {
   return [ok ? bestS * b.g : n * b.g, ok ? 1.0 : 0.0, bestE];
 }
 
+/// 百度 PaddleOCR（PP-OCRv4 中文识别模型），在手机本地运行
+class Paddle {
+  OrtSession? sess;
+  String? inName;
+  List<String> chars = [];
+  String err = '';
+  bool get ok => sess != null;
+
+  Future<void> load() async {
+    try {
+      OrtEnv.instance.init();
+      final keys = await rootBundle.loadString('assets/ppocr_keys_v1.txt');
+      chars = ['', ...keys.split('\n').map((s) => s.replaceAll('\r', '')).where((s) => s.isNotEmpty), ' '];
+      final raw = await rootBundle.load('assets/rec.onnx');
+      final opt = OrtSessionOptions()..setIntraOpNumThreads(4);
+      sess = OrtSession.fromBuffer(raw.buffer.asUint8List(), opt);
+      inName = sess!.inputNames.first;
+    } catch (e) {
+      err = '$e';
+      sess = null;
+    }
+  }
+
+  /// 认一行字，返回 [文字, 平均把握]
+  List<Object>? read(img.Image src, int x, int y, int w, int h) {
+    if (sess == null || w < 4 || h < 4) return null;
+    try {
+      final crop = img.copyCrop(src, x: x, y: y, width: w, height: h);
+      const H = 48;
+      int nw = (crop.width * H / crop.height).ceil();
+      nw = nw.clamp(16, 1600);
+      final rs = img.copyResize(crop, width: nw, height: H, interpolation: img.Interpolation.cubic);
+      final W = ((nw + 7) ~/ 8) * 8;
+      final data = Float32List(3 * H * W);
+      for (int yy = 0; yy < H; yy++) {
+        for (int xx = 0; xx < nw; xx++) {
+          final p = rs.getPixel(xx, yy);
+          final i = yy * W + xx;
+          data[i] = (p.b / 255 - 0.5) / 0.5; // 模型按 BGR 训练
+          data[H * W + i] = (p.g / 255 - 0.5) / 0.5;
+          data[2 * H * W + i] = (p.r / 255 - 0.5) / 0.5;
+        }
+      }
+      final t = OrtValueTensor.createTensorWithDataList(data, [1, 3, H, W]);
+      final ro = OrtRunOptions();
+      final out = sess!.run(ro, {inName!: t});
+      final v = out[0]!.value as List;
+      final steps = v[0] as List;
+      final sb = StringBuffer();
+      int prev = 0;
+      double ps = 0;
+      int pn = 0;
+      for (final s in steps) {
+        final row = s as List;
+        int bi = 0;
+        double bv = -1;
+        for (int c = 0; c < row.length; c++) {
+          final x = (row[c] as num).toDouble();
+          if (x > bv) {
+            bv = x;
+            bi = c;
+          }
+        }
+        if (bi != 0 && bi != prev && bi < chars.length) {
+          sb.write(chars[bi]);
+          ps += bv;
+          pn++;
+        }
+        prev = bi;
+      }
+      t.release();
+      ro.release();
+      for (final o in out) {
+        o?.release();
+      }
+      return [sb.toString(), pn == 0 ? 0.0 : ps / pn];
+    } catch (e) {
+      err = '$e';
+      return null;
+    }
+  }
+}
+
+final paddle = Paddle();
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
   @override
@@ -259,6 +353,8 @@ class _HomePageState extends State<HomePage> {
   double topCut = 0.17, botCut = 0.16; // 只用于录屏取帧时判断画面有没有动
   List<double>? meCol, otCol; // 自动学到的“我/对方”气泡颜色
   bool onlyFlag = false, showOrig = true;
+  bool fine = true; // 精细识别：每个气泡放大后再认一次
+  final scroll = ScrollController();
   String purpose = '存档'; // 存档 / 给AI分析 / 留证据
   final otherCtl = TextEditingController(text: '对方');
   final meCtl = TextEditingController(text: '我');
@@ -375,6 +471,9 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    paddle.load().then((_) {
+      if (mounted) setState(() => prog = paddle.ok ? '识别引擎：PaddleOCR（本地）已就绪' : '高精度引擎没加载上，改用备用引擎：${paddle.err}');
+    });
     listRecords().then((l) {
       if (l.isNotEmpty && mounted) loadRecord(l.first); // 打开时自动恢复上次的记录
     });
@@ -641,6 +740,28 @@ class _HomePageState extends State<HomePage> {
         lines.add(TL(t, r.left / W, r.right / W, r.top / W, r.bottom / W));
       }
     }
+    // 用 PaddleOCR 把每一行重新认一遍（ML Kit 只负责找出字在哪里）
+    if (paddle.ok) {
+      for (int li = 0; li < lines.length; li++) {
+        final l = lines[li];
+        if (l.cy < top || l.cy > bot) continue;
+        final ph = ((l.y1 - l.y0) * W * 0.15).round() + 2;
+        final x0 = max(0, (l.x0 * W).round() - ph), y0 = max(0, (l.y0 * W).round() - ph);
+        final x1 = min(W, (l.x1 * W).round() + ph), y1 = min(H, (l.y1 * W).round() + ph);
+        final r = paddle.read(im, x0, y0, x1 - x0, y1 - y0);
+        if (r == null) continue;
+        final pt = (r[0] as String).trim();
+        final conf = r[1] as double;
+        if (pt.isEmpty) continue;
+        // 把握大、长度合理才替换
+        final a = norm(pt).length, b = norm(l.t).length;
+        if (conf >= 0.6 && a >= b * 0.6 && a <= b * 1.6 + 2) {
+          lines[li] = TL(pt, l.x0, l.x1, l.y0, l.y1)..conf = conf;
+        } else {
+          lines[li] = TL(l.t, l.x0, l.x1, l.y0, l.y1)..conf = min(conf, 0.5);
+        }
+      }
+    }
     final outside = <TL>[];
     for (final l in lines) {
       if (l.cy < top || l.cy > bot) continue;
@@ -794,8 +915,40 @@ class _HomePageState extends State<HomePage> {
         final before = t;
         t = t.replaceAll(RegExp(r'[A-Za-z0-9@€©®°•·色]{0,3}\u0001'), '[表情]');
         final stripped = anyEmoji && before.replaceAll('\u0001', '[表情]') != t;
-        if (u.lines.isEmpty) t = '[表情]';
+        bool bare = false;
+        if (u.lines.isEmpty) {
+          // 没认出字的小块：太小的是界面圆点之类，直接丢掉
+          if (u.w < 0.08 || u.h < 0.03) continue;
+          t = '[表情]';
+          bare = true;
+        }
+        // 精细识别：把这个气泡单独裁出来放大 2 倍再认一次
+        if (fine && !paddle.ok && !bare && !u.truncTop && !u.truncBot) {
+          try {
+            final bx = max(0, (u.x0 * W).floor()), by = max(0, (u.y0 * W).floor());
+            final bw2 = min(W - bx, (u.w * W).ceil()), bh2 = min(H - by, (u.h * W).ceil());
+            final bc = img.copyCrop(im, x: bx, y: by, width: bw2, height: bh2);
+            final pad = img.Image(width: bw2 * 2 + 80, height: bh2 * 2 + 80);
+            img.fill(pad, color: img.ColorRgb8(u.col[0], u.col[1], u.col[2]));
+            img.compositeImage(pad, img.copyResize(bc, width: bw2 * 2, height: bh2 * 2, interpolation: img.Interpolation.cubic), dstX: 40, dstY: 40);
+            final fp = '$tmp/fine_${stamp}_${idx}_$k.png';
+            await File(fp).writeAsBytes(img.encodePng(pad));
+            final rr = await rec.processImage(InputImage.fromFilePath(fp));
+            final fl = <TL>[];
+            for (final b in rr.blocks) {
+              for (final l in b.lines) {
+                final r = l.boundingBox;
+                fl.add(TL(l.text, r.left / pad.width, r.right / pad.width, r.top / pad.width, r.bottom / pad.width));
+              }
+            }
+            var ft = cleanText(joinLines(fl));
+            if (anyEmoji) ft = ft.replaceAll(RegExp(r'[A-Za-z0-9@€©®°•·色]{1,3}$'), '') + (t.endsWith('[表情]') ? '[表情]' : '');
+            if (cjkCount(ft) >= cjkCount(t) * 0.8 && norm(ft).length >= norm(t).length * 0.8 && norm(ft).length <= norm(t).length * 1.3 + 2) t = ft;
+          } catch (_) {}
+        }
         final o = Obs('text', u.side, u.y0, u.y1, sure: u.sure, text: t);
+        o.bare = bare;
+        if (u.lines.any((l) => l.conf < 0.85)) o.note = '有字认得没把握';
         o.truncTop = u.truncTop;
         o.truncBot = u.truncBot;
         o.stripped = stripped;
@@ -834,6 +987,28 @@ class _HomePageState extends State<HomePage> {
       }
     }
 
+    // 同一个人并排发的几张图（例如两只猫的贴图）合成一条
+    final ims = obs.where((o) => o.kind == 'img').toList()..sort((a, b) => a.x0.compareTo(b.x0));
+    for (int a = 0; a < ims.length; a++) {
+      final A = ims[a];
+      if (A.img == null) continue;
+      for (int b = a + 1; b < ims.length; b++) {
+        final B = ims[b];
+        if (B.img == null || B.side != A.side) continue;
+        final ov = min(A.y1, B.y1) - max(A.y0, B.y0);
+        if (ov > 0.5 * min(A.y1 - A.y0, B.y1 - B.y0)) {
+          A.more.add(B.img!);
+          A.x1 = max(A.x1, B.x1);
+          A.y0 = min(A.y0, B.y0);
+          A.y1 = max(A.y1, B.y1);
+          A.truncTop = A.truncTop || B.truncTop;
+          A.truncBot = A.truncBot || B.truncBot;
+          B.img = null;
+        }
+      }
+    }
+    obs.removeWhere((o) => o.kind == 'img' && o.img == null);
+
     // 每一行的亮度特征，用来算两帧之间滚动了多少
     final rows = <Float64List>[];
     for (int gy = 0; gy < gh; gy++) {
@@ -871,7 +1046,7 @@ class _HomePageState extends State<HomePage> {
       if (ov < 0.3 * min(c.x1 - c.x0, o.x1 - o.x0)) continue;
       if (o.kind == 'text') {
         final ok = c.obs.any((x) =>
-            x.trunc || o.trunc || norm(x.text).length < 2 || norm(o.text).length < 2 || sim(x.text, o.text) >= 0.35);
+            x.trunc || o.trunc || (x.bare && o.bare) || (norm(x.text).length < 2 && norm(o.text).length < 2) || sim(x.text, o.text) >= 0.5);
         if (!ok) continue;
       }
       if (o.sure == 2 && c.obs.any((x) => x.sure == 2 && x.side != o.side)) continue;
@@ -932,7 +1107,7 @@ class _HomePageState extends State<HomePage> {
       if (o.quote != null && o.quote!.isNotEmpty) qv[o.quote!] = (qv[o.quote!] ?? 0) + 1;
     }
     String? quote;
-    if (qv.isNotEmpty) quote = qv.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
+    if (qv.isNotEmpty) quote = qv.keys.reduce((a, b) => norm(b).length > norm(a).length ? b : a); // 取最完整的那份
     final imgO = c.kind == 'img' ? (full.isNotEmpty ? full.first : c.obs.first) : null;
     return Msg(side, bestO.text,
         kind: c.kind,
@@ -950,7 +1125,9 @@ class _HomePageState extends State<HomePage> {
       ..fx1 = bestO.x1
       ..fy0 = bestO.fy0
       ..fy1 = bestO.fy1
-      ..caption = c.obs.map((o) => o.caption).firstWhere((x) => x != null, orElse: () => null);
+      ..caption = c.obs.map((o) => o.caption).firstWhere((x) => x != null, orElse: () => null)
+      ..more = imgO?.more ?? []
+      ..srcs = c.obs.map((o) => o.src).toSet();
   }
 
   Future<void> run() async {
@@ -988,10 +1165,13 @@ class _HomePageState extends State<HomePage> {
             final last = clus.isEmpty ? off : clus.map((c) => c.y1).reduce(max);
             o2 = last + 0.02 - fr.top;
             gaps.add(Msg('sys', '⚠ 第 $i 张和第 ${i + 1} 张之间画面接不上，中间可能漏了消息，请对照录屏检查',
-                kind: 'gap', flag: true, why: '画面不连续', y: last + 0.01));
+                kind: 'gap', flag: true, why: '画面不连续', y: last + 0.01)
+              ..src = -2);
           }
           off = o2;
         }
+        fr.obs.sort((a, b) => a.y0.compareTo(b.y0));
+        int anchor = -1;
         for (final o in fr.obs) {
           o.src = i;
           o.fy0 = o.y0;
@@ -1001,16 +1181,45 @@ class _HomePageState extends State<HomePage> {
           final c = findClu(clus, o);
           if (c != null) {
             c.add(o);
+            final ci = clus.indexOf(c);
+            if (ci > anchor) anchor = ci;
           } else {
             final nc = Clu(o.kind, o.y0, o.y1, o.x0, o.x1);
             nc.add(o);
-            clus.add(nc);
-            clus.sort((a, b) => a.cy.compareTo(b.cy));
+            // 放在这一帧里它上面那条消息的后面，保证顺序和画面一致
+            int pos = anchor + 1;
+            if (anchor < 0) {
+              pos = clus.indexWhere((x) => x.cy > nc.cy);
+              if (pos < 0) pos = clus.length;
+            }
+            clus.insert(pos, nc);
+            anchor = pos;
           }
+        }
+        for (final g in gaps.where((g) => g.src == -2)) {
+          g.src = clus.length; // 记住断档出现在第几条之后
         }
         prev = fr;
       }
-      final res = [...clus.map(finalize), ...gaps]..sort((a, b) => a.y.compareTo(b.y));
+      // 只在一帧里出现、又没有文字的小块，多半是界面碎片，丢掉
+      final keep = <Clu>[];
+      final gapAt = <int, List<Msg>>{};
+      for (final g in gaps) {
+        gapAt.putIfAbsent(g.src, () => []).add(g);
+      }
+      final res = <Msg>[];
+      for (int ci = 0; ci < clus.length; ci++) {
+        final c = clus[ci];
+        final frames = c.obs.map((o) => o.src).toSet().length;
+        final bare = c.obs.every((o) => o.bare);
+        if (!(bare && frames < 2)) {
+          keep.add(c);
+          res.add(finalize(c));
+        }
+        for (final g in gapAt[ci + 1] ?? <Msg>[]) {
+          res.add(g..src = -1);
+        }
+      }
       // 相邻重复的时间去掉
       final out = <Msg>[];
       for (final m in res) {
@@ -1018,7 +1227,9 @@ class _HomePageState extends State<HomePage> {
           int j = -1;
           for (int k = out.length - 1; k >= max(0, out.length - 8); k--) {
             final a = out[k];
-            if (a.kind == 'text' && a.s == m.s && sim(a.t, m.t) >= 0.82) {
+            final together = a.srcs.intersection(m.srcs).isNotEmpty; // 同一张截图里同时出现 = 两条不同的消息
+            final near = a.srcs.any((p) => m.srcs.any((q) => (p - q).abs() <= 2));
+            if (a.kind == 'text' && a.s == m.s && !together && near && sim(a.t, m.t) >= 0.82) {
               j = k;
               break;
             }
@@ -1033,9 +1244,36 @@ class _HomePageState extends State<HomePage> {
             continue;
           }
         }
-        if (m.kind == 'sys' && out.isNotEmpty && out.last.kind == 'sys' && norm(out.last.t) == norm(m.t)) continue;
+        if (m.kind == 'sys' && out.isNotEmpty && out.last.kind == 'sys') {
+          final da = RegExp(r'\d{1,2}[:：]\d{2}').stringMatch(out.last.t), db = RegExp(r'\d{1,2}[:：]\d{2}').stringMatch(m.t);
+          if (norm(out.last.t) == norm(m.t)) continue;
+          if (da != null && da == db) {
+            if (!_timeRe.hasMatch(out.last.t) && _timeRe.hasMatch(m.t)) out[out.length - 1] = m;
+            continue;
+          }
+        }
         out.add(m);
       }
+      // 截图边缘只露出半截的消息碎片：如果旁边有完整版本，就并进去
+      for (int k = out.length - 1; k >= 0; k--) {
+        final a = out[k];
+        if (a.kind != 'text' || !a.why.contains('只截到一部分')) continue;
+        for (int j = max(0, k - 3); j <= min(out.length - 1, k + 3); j++) {
+          if (j == k) continue;
+          final b = out[j];
+          if (b.kind != 'text' || b.s != a.s || b.why.contains('只截到一部分')) continue;
+          final na = norm(a.t), nb = norm(b.t);
+          if (na.length >= 2 && nb.length > na.length && (nb.contains(na) || sim(na, nb.substring(0, min(nb.length, na.length + 2))) >= 0.6 || sim(na, nb.substring(max(0, nb.length - na.length - 2))) >= 0.6)) {
+            b.srcs.addAll(a.srcs);
+            out.removeAt(k);
+            break;
+          }
+        }
+      }
+      // 只露半截、又只在一张截图出现、且很短的乱码碎片丢掉
+      out.removeWhere((x) => x.kind == 'text' && x.srcs.length < 2 && x.why.contains('只截到一部分') && cjkCount(x.t) < 2);
+      // 两条消息之间孤零零的 [表情]，只在一张截图出现 → 界面碎片
+      out.removeWhere((x) => x.kind == 'text' && x.t == '[表情]' && x.srcs.length < 2);
       setState(() => msgs = out);
       await saveRecord();
       final nf = msgs.where((m) => m.flag).length;
@@ -1060,9 +1298,12 @@ class _HomePageState extends State<HomePage> {
     final b = StringBuffer();
     b.writeln('# 与${nm('other')}的聊天记录');
     b.writeln();
+    b.writeln('（app 版本 $appVer）');
+    b.writeln();
     b.writeln('- 参与者：**${nm('me')}**（我，记录整理者）、**${nm('other')}**（对方）');
     b.writeln('- 共 ${countMsgs()} 条消息，按时间先后排列；每条有编号，分析时请引用编号，例如“（#12）”');
     b.writeln('- 标记：`[表情]` 表情符号；`[图片N]` 第 N 张图片；`↳ 引用` 这条消息回复的那句话；`⚠` 识别可能不准');
+    b.writeln('- 图片文件在同一个包的 media 文件夹里，[图片N]/[贴图N] 对应 media/N.jpg');
     b.writeln('- 以下为原始聊天转录，未做润色');
     b.writeln();
     int imgN = 0;
@@ -1080,14 +1321,18 @@ class _HomePageState extends State<HomePage> {
       var t = x.t;
       if (x.kind == 'img') {
         imgN++;
-        t = '[图片$imgN]${x.caption != null ? '（图中文字：${x.caption}）' : ''}';
+        final ns = [for (int q = 0; q <= x.more.length; q++) imgN + q];
+        imgN += x.more.length;
+        t = '[${imgLabel(x)}${ns.join('、')}]${x.more.isNotEmpty ? '（${x.more.length + 1} 张并排）' : ''}${x.caption != null ? '（图中文字：${x.caption}）' : ''}';
       }
-      b.writeln('**#${no[x]} ${nm(x.s)}**：$t${x.flag ? ' ⚠' : ''}');
+      b.writeln('**#${no[x]} ${nm(x.s)}**：$t${x.flag ? ' ⚠' : ''}${x.src >= 0 ? ' `[截图${(x.src + 1).toString().padLeft(3, '0')}]`' : ''}');
       if (x.quote != null) b.writeln('> ↳ 引用：${x.quote}');
       b.writeln();
     }
     return b.toString();
   }
+
+  String imgLabel(Msg x) => (x.iw > 0 && x.iw < 200 && x.caption == null) || x.more.isNotEmpty ? '贴图' : '图片';
 
   int countMsgs() => msgs.where((m) => m.kind == 'text' || m.kind == 'img').length;
 
@@ -1136,7 +1381,7 @@ class _HomePageState extends State<HomePage> {
     final body = StringBuffer();
     final rels = StringBuffer();
     body.write('<w:p>${run('与${otherCtl.text}的聊天记录', b: true, size: 32)}</w:p>');
-    body.write('<w:p>${run('由截图整理，共 ${countMsgs()} 条消息 · ${DateTime.now().toString().substring(0, 16)}', color: '888888', size: 18)}</w:p>');
+    body.write('<w:p>${run('由截图整理（$appVer），共 ${countMsgs()} 条消息 · ${DateTime.now().toString().substring(0, 16)}', color: '888888', size: 18)}</w:p>');
     int n = 0;
     final nos = numbers();
     for (final mm in msgs) {
@@ -1148,6 +1393,16 @@ class _HomePageState extends State<HomePage> {
       final who = run('#${nos[mm]} ${nm(mm.s)}：', b: true, color: mm.s == 'me' ? '7B3FA0' : '333333');
       if (mm.kind == 'img' && mm.img != null && File(mm.img!).existsSync()) {
         n++;
+        for (final extra in mm.more.where((p) => File(p).existsSync())) {
+          final eb = await File(extra).readAsBytes();
+          final ei = img.decodeImage(eb);
+          arc.addFile(ArchiveFile('word/media/image$n.jpg', eb.length, eb));
+          rels.write('<Relationship Id="rImg$n" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image$n.jpg"/>');
+          const ecx = 1371600;
+          final ecy = ei == null ? 1371600 : (ecx * ei.height / max(ei.width, 1)).round();
+          body.write('<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$ecx" cy="$ecy"/><wp:docPr id="$n" name="Picture $n"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="$n" name="image$n.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rImg$n"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$ecx" cy="$ecy"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>');
+          n++;
+        }
         final bytes = await File(mm.img!).readAsBytes();
         arc.addFile(ArchiveFile('word/media/image$n.jpg', bytes.length, bytes));
         rels.write('<Relationship Id="rImg$n" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image$n.jpg"/>');
@@ -1160,6 +1415,9 @@ class _HomePageState extends State<HomePage> {
         body.write('<w:p>$who</w:p><w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$cx" cy="$cy"/><wp:docPr id="$n" name="Picture $n"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="$n" name="image$n.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rImg$n"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$cx" cy="$cy"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>');
       } else {
         body.write('<w:p>$who${run(mm.t)}</w:p>');
+        if (purpose == '留证据' && mm.src >= 0) {
+          body.write('<w:p>${run('来源：截图 ${(mm.src + 1).toString().padLeft(3, '0')}.jpg', color: '999999', size: 16)}</w:p>');
+        }
         if (purpose == '留证据' && mm.crop != null && File(mm.crop!).existsSync()) {
           n++;
           final bytes = await File(mm.crop!).readAsBytes();
@@ -1196,9 +1454,29 @@ class _HomePageState extends State<HomePage> {
     if (msgs.isEmpty) return;
     if (ext == 'md') {
       final dir = await getTemporaryDirectory();
-      final f = File('${dir.path}/${fname('md')}');
-      await f.writeAsString(markdown());
-      await Share.shareXFiles([XFile(f.path)], text: '聊天记录');
+      final pics = <String>[];
+      for (final x in msgs.where((x) => x.kind == 'img' && x.img != null)) {
+        pics.add(x.img!);
+        pics.addAll(x.more);
+      }
+      if (pics.isEmpty) {
+        final f = File('${dir.path}/${fname('md')}');
+        await f.writeAsString(markdown());
+        await Share.shareXFiles([XFile(f.path)], text: '聊天记录');
+        return;
+      }
+      // 带图片：打成一个包，Markdown 里的 [图片N] 对应 media/N.jpg，可以一起发给能看图的 AI
+      final arc = Archive();
+      final mdb = utf8.encode(markdown());
+      arc.addFile(ArchiveFile('聊天记录.md', mdb.length, mdb));
+      for (int q = 0; q < pics.length; q++) {
+        if (!File(pics[q]).existsSync()) continue;
+        final b = await File(pics[q]).readAsBytes();
+        arc.addFile(ArchiveFile('media/${q + 1}.jpg', b.length, b));
+      }
+      final f = File('${dir.path}/${fname('zip')}');
+      await f.writeAsBytes(ZipEncoder().encode(arc)!);
+      await Share.shareXFiles([XFile(f.path)], text: '聊天记录（含图片）');
       return;
     }
     if (ext == 'doc') {
@@ -1392,7 +1670,7 @@ class _HomePageState extends State<HomePage> {
     final nos = numbers();
     return Scaffold(
       appBar: AppBar(
-        title: const Text('聊天截图转文档'),
+        title: const Text('聊天截图转文档 $appVer'),
         actions: [
           IconButton(icon: const Icon(Icons.history), tooltip: '历史记录', onPressed: busy ? null : showHistory),
           PopupMenuButton<String>(
@@ -1408,8 +1686,24 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
+      floatingActionButton: Column(mainAxisSize: MainAxisSize.min, children: [
+        FloatingActionButton.small(
+          heroTag: 'top',
+          tooltip: '回到顶部',
+          onPressed: () => scroll.animateTo(0, duration: const Duration(milliseconds: 300), curve: Curves.easeOut),
+          child: const Icon(Icons.vertical_align_top),
+        ),
+        const SizedBox(height: 8),
+        FloatingActionButton.small(
+          heroTag: 'bottom',
+          tooltip: '到底部（导出）',
+          onPressed: () => scroll.animateTo(scroll.position.maxScrollExtent, duration: const Duration(milliseconds: 300), curve: Curves.easeOut),
+          child: const Icon(Icons.vertical_align_bottom),
+        ),
+      ]),
       body: ListView(
-        padding: const EdgeInsets.all(12),
+        controller: scroll,
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 120),
         children: [
           FilledButton.icon(
             onPressed: busy ? null : pickVideo,
@@ -1496,7 +1790,13 @@ class _HomePageState extends State<HomePage> {
                       ? '推荐“复制全部”或导出 Markdown：带编号、说话人、引用和图片标记，直接发给 AI；让 AI 引用编号，就能回来查原话'
                       : 'Word 里每条消息下附原图截图；修改过的保留识别原文。建议同时“打包截图”保存原图',
               style: const TextStyle(fontSize: 12, color: Colors.grey)),
-          const SizedBox(height: 8),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: const Text('精细识别（每个气泡放大再认一次，更准，慢 2–3 倍）', style: TextStyle(fontSize: 13)),
+            value: fine,
+            onChanged: (v) => setState(() => fine = v),
+          ),
           FilledButton(
             onPressed: busy || files.isEmpty ? null : run,
             child: Padding(padding: const EdgeInsets.all(12), child: Text(busy ? '识别中…' : '② 开始识别', style: const TextStyle(fontSize: 16))),
