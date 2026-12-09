@@ -36,6 +36,14 @@ jobs:
           sed -i 's/android:label="chat2doc"/android:label="聊天截图转文档"/' android/app/src/main/AndroidManifest.xml
           rm -rf test
 
+      - name: 下载 PaddleOCR 中文识别模型
+        run: |
+          mkdir -p assets
+          curl -fL --retry 3 -o assets/rec.onnx https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx
+          curl -fL --retry 3 -o assets/ppocr_keys_v1.txt https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release/2.7/ppocr/utils/ppocr_keys_v1.txt
+          ls -la assets
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle || true
+
       - run: flutter pub get
 
       - name: 打包
