@@ -16,7 +16,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 
-const appVer = 'v14';
+const appVer = 'v15';
 
 void main() => runApp(const MyApp());
 
@@ -355,6 +355,7 @@ class _HomePageState extends State<HomePage> {
   bool onlyFlag = false, showOrig = true;
   bool fine = true; // 精细识别：每个气泡放大后再认一次
   final scroll = ScrollController();
+  int doneN = 0; // 前多少张截图已经识别过
   String purpose = '存档'; // 存档 / 给AI分析 / 留证据
   final otherCtl = TextEditingController(text: '对方');
   final meCtl = TextEditingController(text: '我');
@@ -396,6 +397,7 @@ class _HomePageState extends State<HomePage> {
       'bot': botCut,
       'time': DateTime.now().toString().substring(0, 16),
       'files': files.map((f) => f.path).toList(),
+      'done': doneN,
       'msgs': msgs.map((x) => x.toJson()).toList(),
     };
     await File('${dir.path}/record.json').writeAsString(jsonEncode(j));
@@ -420,6 +422,7 @@ class _HomePageState extends State<HomePage> {
   void loadRecord(Map<String, dynamic> j) {
     setState(() {
       curId = j['id'];
+      doneN = j['done'] ?? (((j['msgs'] ?? []) as List).isNotEmpty ? ((j['files'] ?? []) as List).length : 0);
       otherCtl.text = j['name'] ?? '对方';
       meCtl.text = j['me'] ?? '我';
       preset = j['preset'] ?? 'Soul';
@@ -486,7 +489,36 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
+  /// 已有内容时，问一下：接着上次，还是新建一段
+  Future<bool> askContinue() async {
+    if (files.isEmpty && msgs.isEmpty) return true;
+    final r = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('当前已有一段记录'),
+        content: Text('现在有 ${files.length} 张截图、${countMsgs()} 条消息。新导入的内容要怎么处理？'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'new'), child: const Text('新建一段')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'add'), child: const Text('接在后面')),
+        ],
+      ),
+    );
+    if (r == null) return false;
+    if (r == 'new') {
+      setState(() {
+        files = [];
+        msgs = [];
+        doneN = 0;
+        curId = null;
+        prog = '已新建，旧记录在“历史”里。';
+      });
+    }
+    return true;
+  }
+
   Future<void> pick() async {
+    if (!await askContinue()) return;
     final list = await ImagePicker().pickMultiImage();
     if (list.isEmpty) return;
     if (files.isEmpty) curId = null;
@@ -516,6 +548,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> pickVideo() async {
+    if (!await askContinue()) return;
     final v = await ImagePicker().pickVideo(source: ImageSource.gallery);
     if (v == null) return;
     setState(() {
@@ -1130,8 +1163,10 @@ class _HomePageState extends State<HomePage> {
       ..srcs = c.obs.map((o) => o.src).toSet();
   }
 
-  Future<void> run() async {
+  Future<void> run({bool all = false}) async {
     if (files.isEmpty) return;
+    final inc = !all && doneN > 0 && doneN < files.length && msgs.isNotEmpty;
+    final start = inc ? max(0, doneN - 3) : 0; // 往前多带 3 张，用来和旧内容接上
     setState(() {
       busy = true;
       meCol = null;
@@ -1143,8 +1178,8 @@ class _HomePageState extends State<HomePage> {
       final gaps = <Msg>[];
       double off = 0;
       FrameRes? prev;
-      for (int i = 0; i < files.length; i++) {
-        setState(() => prog = '正在分析第 ${i + 1} / ${files.length} 张…');
+      for (int i = start; i < files.length; i++) {
+        setState(() => prog = '正在分析第 ${i + 1} / ${files.length} 张…${inc ? '（只识别新增的）' : ''}');
         final fr = await analyzeFrame(files[i].path, i, tmp);
         if (fr == null) continue;
         if (prev != null) {
@@ -1274,7 +1309,23 @@ class _HomePageState extends State<HomePage> {
       out.removeWhere((x) => x.kind == 'text' && x.srcs.length < 2 && x.why.contains('只截到一部分') && cjkCount(x.t) < 2);
       // 两条消息之间孤零零的 [表情]，只在一张截图出现 → 界面碎片
       out.removeWhere((x) => x.kind == 'text' && x.t == '[表情]' && x.srcs.length < 2);
-      setState(() => msgs = out);
+      if (inc) {
+        // 只保留新截图里的内容；和旧记录末尾重复的去掉
+        final tail = msgs.length > 30 ? msgs.sublist(msgs.length - 30) : msgs;
+        final add = <Msg>[];
+        for (final x in out) {
+          if (x.kind == 'gap') continue;
+          if (x.srcs.isNotEmpty && x.srcs.every((s) => s < doneN)) continue; // 完全来自旧截图
+          final dup = tail.any((a) => a.kind == x.kind && a.s == x.s && (x.kind == 'sys' ? norm(a.t) == norm(x.t) : (x.kind == 'text' && sim(a.t, x.t) >= 0.85)));
+          if (dup && x.srcs.any((s) => s < doneN)) continue;
+          add.add(x);
+        }
+        final merged = [...msgs, Msg('sys', '—— 以下为新导入的内容 ——', kind: 'sys'), ...add];
+        setState(() => msgs = merged);
+      } else {
+        setState(() => msgs = out);
+      }
+      doneN = files.length;
       await saveRecord();
       final nf = msgs.where((m) => m.flag).length;
       setState(() => prog = '完成：共 ${countMsgs()} 条消息，其中 $nf 处需要核对（标黄）。可以打开“只看待核对”逐条确认。');
@@ -1766,6 +1817,7 @@ class _HomePageState extends State<HomePage> {
                             msgs = [];
                             prog = '已新建，旧记录在“历史”里。';
                             curId = null;
+                            doneN = 0;
                           }),
                   child: const Text('新建')),
             ]),
@@ -1798,9 +1850,22 @@ class _HomePageState extends State<HomePage> {
             onChanged: (v) => setState(() => fine = v),
           ),
           FilledButton(
-            onPressed: busy || files.isEmpty ? null : run,
-            child: Padding(padding: const EdgeInsets.all(12), child: Text(busy ? '识别中…' : '② 开始识别', style: const TextStyle(fontSize: 16))),
+            onPressed: busy || files.isEmpty || (doneN >= files.length && msgs.isNotEmpty) ? null : () => run(),
+            child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                    busy
+                        ? '识别中…'
+                        : (doneN > 0 && doneN < files.length && msgs.isNotEmpty)
+                            ? '② 只识别新增的 ${files.length - doneN} 张'
+                            : (doneN >= files.length && msgs.isNotEmpty ? '已识别完（无新增）' : '② 开始识别'),
+                    style: const TextStyle(fontSize: 16))),
           ),
+          if (msgs.isNotEmpty && !busy)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(onPressed: () => run(all: true), child: const Text('全部重新识别', style: TextStyle(fontSize: 12))),
+            ),
           if (prog.isNotEmpty) Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text(prog)),
           if (busy) const LinearProgressIndicator(),
           if (msgs.isNotEmpty)
